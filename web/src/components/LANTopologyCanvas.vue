@@ -527,7 +527,7 @@ watch(() => [props.loading, visibleNodeKey.value, props.topology.snapshot?.id ??
       aria-label="局域网设备拓扑画布"
       @node-click="onNodeClick($event.node.id)" @node-drag-stop="onNodeDragStop" @viewport-change="onViewportChange"
     >
-      <Background :gap="22" :size="1" pattern-color="#d9e1e5" />
+      <Background :gap="22" :size="1" pattern-color="#e8edf0" />
       <template #node-topology="{ id, data }">
         <Handle id="top" type="target" :position="Position.Top" class="topology-handle" />
         <Handle id="bottom" type="source" :position="Position.Bottom" class="topology-handle" />
