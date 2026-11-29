@@ -374,13 +374,19 @@ type LANTopologyLink struct {
 	To   string `json:"to"`
 }
 
+type LANTopologyViewport struct {
+	X    float64 `json:"x"`
+	Y    float64 `json:"y"`
+	Zoom float64 `json:"zoom"`
+}
 type LANTopologyLayout struct {
-	Version        int                         `json:"version"`
-	Mode           string                      `json:"mode,omitempty"`
-	Positions      map[string]LANTopologyPoint `json:"positions"`
-	RootAssignments map[string]string          `json:"root_assignments,omitempty"`
-	Infrastructure []LANTopologyInfrastructure `json:"infrastructure"`
-	ConfirmedLinks []LANTopologyLink           `json:"confirmed_links"`
+	Version         int                         `json:"version"`
+	Mode            string                      `json:"mode,omitempty"`
+	Positions       map[string]LANTopologyPoint `json:"positions"`
+	Viewport        *LANTopologyViewport        `json:"viewport,omitempty"`
+	RootAssignments map[string]string           `json:"root_assignments,omitempty"`
+	Infrastructure  []LANTopologyInfrastructure `json:"infrastructure"`
+	ConfirmedLinks  []LANTopologyLink           `json:"confirmed_links"`
 }
 
 type LANTopologySettings struct {

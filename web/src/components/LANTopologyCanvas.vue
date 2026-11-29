@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { Background, Handle, Position, VueFlow, setupVueFlow, type Edge, type Node } from '@xyflow/vue'
+import { Background, Handle, Position, VueFlow, setupVueFlow, type Edge, type Node, type NodeDragEvent } from '@xyflow/vue'
 import '@xyflow/vue/style.css'
 import { Box, Clock3, Cpu, HardDrive, Laptop, Minus, Monitor, Network, Plus, Router, Server, Smartphone, Tablet, Tv, ZoomIn, ZoomOut } from '@lucide/vue'
 
@@ -12,12 +12,12 @@ type LANDevice = { key: string; network_id?: string; name: string; device_catego
 type DockerNetwork = { id: string; name: string; subnet_cidrs: string[]; containers: { id: string; name: string; ipv4_address?: string }[] }
 type Agent = { id: string; name: string; type: string; device_category: string; last_seen: string; interfaces: LANDevice[]; docker_networks: DockerNetwork[] }
 type Infra = { id: string; name: string; category: string; x: number; y: number }
-type Layout = { version: number; mode?: 'hierarchy' | 'nebula'; positions: Record<string, Point>; root_assignments?: Record<string, string>; infrastructure: Infra[]; confirmed_links: { id: string; from: string; to: string }[] }
+type Layout = { version: number; mode?: 'hierarchy' | 'nebula'; positions: Record<string, Point>; viewport?: { x: number; y: number; zoom: number }; root_assignments?: Record<string, string>; infrastructure: Infra[]; confirmed_links: { id: string; from: string; to: string }[] }
 type Snapshot = { id: number; captured_at: string }
 type Center = { id: string; name: string; known: boolean }
 type Topology = { agents: Agent[]; groups: { id?: string; network_id: string; network_prefix: string; root_device_key?: string; root_agent_id?: string; center?: Center; agents: Agent[]; assets: LANDevice[] }[]; unassigned: { center?: Center; agents?: Agent[]; assets: LANDevice[] }; layout: Layout; settings: { snapshot_interval_minutes: number; retention_days: number }; snapshot?: Snapshot }
 
-const props = defineProps<{ topology: Topology; snapshots: Snapshot[]; staleCount: number; loading?: boolean; loadError?: string }>()
+const props = defineProps<{ topology: Topology; snapshots: Snapshot[]; staleCount: number; loading?: boolean; loadError?: string; layoutSaving?: boolean; layoutSaved?: boolean; layoutSaveError?: string }>()
 const emit = defineEmits<{
   (event: 'open-agent', agent: Agent): void
   (event: 'open-asset', asset: LANDevice): void
@@ -33,7 +33,7 @@ const minZoom = 0.02
 const maxZoom = 5
 const flowNodes = ref<FlowNode[]>([])
 const flowEdges = ref<FlowEdge[]>([])
-const { fitView: flowFitView, zoomTo: flowZoomTo } = setupVueFlow<FlowNode, FlowEdge>({ minZoom, maxZoom })
+const { fitView: flowFitView, zoomTo: flowZoomTo, setViewport: flowSetViewport } = setupVueFlow<FlowNode, FlowEdge>({ minZoom, maxZoom })
 const connectMode = ref(false)
 const linkStart = ref('')
 const infraDialog = ref(false)
@@ -42,7 +42,10 @@ const infraCategory = ref('router')
 const interval = ref(5)
 const retention = ref(7)
 const settingsDirty = ref(false)
+const layoutDirty = ref(false)
 const positions = ref<Record<string, Point>>({})
+const viewport = ref<{ x: number; y: number; zoom: number }>()
+let restoringViewport = false
 const layoutMode = ref<'hierarchy' | 'nebula'>('hierarchy')
 const topologyLayoutVersion = 4
 const topologyNodeWidth = 164
@@ -54,14 +57,13 @@ const links = ref<Layout['confirmed_links']>([])
 const isHistorical = computed(() => Boolean(props.topology.snapshot))
 
 watch(() => ({ layout: props.topology.layout, groups: props.topology.groups, loading: props.loading }), ({ layout, loading }) => {
+  if (loading || (layoutDirty.value && !isHistorical.value)) return
   infrastructure.value = [...(layout?.infrastructure ?? [])]
   links.value = [...(layout?.confirmed_links ?? [])]
   layoutMode.value = layout?.mode === 'nebula' ? 'nebula' : 'hierarchy'
   const obsoleteLayout = (layout?.version ?? 0) < topologyLayoutVersion
   const savedPositions = obsoleteLayout ? {} : (layout?.positions ?? {})
-  const nextPositions: Record<string, Point> = layout?.mode === 'nebula'
-    ? Object.fromEntries(Object.entries(savedPositions).map(([id, point]) => [id.startsWith('nebula:') ? id : ('nebula:' + id), point]))
-    : { ...savedPositions }
+  const nextPositions: Record<string, Point> = { ...savedPositions }
   const assignments = rootAssignments()
   const oldAssignments = layout?.root_assignments ?? {}
   let rootChanged = false
@@ -74,17 +76,10 @@ watch(() => ({ layout: props.topology.layout, groups: props.topology.groups, loa
     }
   }
   positions.value = nextPositions
-  if (!loading && !isHistorical.value && (obsoleteLayout || rootChanged)) {
-    emit('save-layout', {
-      version: topologyLayoutVersion,
-      mode: layoutMode.value,
-      positions: nextPositions,
-      root_assignments: assignments,
-      infrastructure: infrastructure.value,
-      confirmed_links: links.value,
-    })
-  }
+  viewport.value = layout?.viewport
+  layoutDirty.value = !isHistorical.value && (obsoleteLayout || rootChanged)
 }, { deep: true })
+watch(() => props.layoutSaved, (saved) => { if (saved) layoutDirty.value = false })
 watch(isHistorical, () => {
   connectMode.value = false
   linkStart.value = ''
@@ -418,7 +413,8 @@ async function zoomTo(nextScale: number): Promise<void> {
   scale.value = bounded
 }
 function zoom(delta: number): void { void zoomTo(scale.value * (delta > 0 ? 1.25 : 0.8)) }
-async function fitView(all = true): Promise<boolean> {
+async function fitView(all = true, userInitiated = false): Promise<boolean> {
+  if (userInitiated) markLayoutDirty()
   if (!flowNodes.value.length) return false
   if (all) return flowFitView({ padding: 0.16, maxZoom: 1.25, minZoom })
 
@@ -431,12 +427,20 @@ async function fitView(all = true): Promise<boolean> {
   const nodes = flowNodes.value.filter((node) => ids.has(node.id))
   return flowFitView({ nodes, padding: 0.16, maxZoom: 1.1, minZoom: 0.08 })
 }
-function onViewportChange(viewport: { zoom: number }): void { scale.value = viewport.zoom }
-function onNodeDragStop(_event: MouseEvent | TouchEvent, node: FlowNode): void {
-  const x = Math.max(-layoutCoordinateLimit, Math.min(layoutCoordinateLimit, node.position.x))
-  const y = Math.max(-layoutCoordinateLimit, Math.min(layoutCoordinateLimit, node.position.y))
-  positions.value = { ...positions.value, [positionKey(node.id)]: { x, y } }
-  persistLayout()
+function onViewportChange(nextViewport: { x: number; y: number; zoom: number }): void {
+  viewport.value = { x: nextViewport.x, y: nextViewport.y, zoom: nextViewport.zoom }
+  scale.value = nextViewport.zoom
+  if (!restoringViewport && !props.loading) markLayoutDirty()
+}
+function onNodeDragStop(payload: NodeDragEvent<FlowNode>): void {
+  const next = { ...positions.value }
+  for (const node of payload.nodes) {
+    const x = Math.max(-layoutCoordinateLimit, Math.min(layoutCoordinateLimit, node.position.x))
+    const y = Math.max(-layoutCoordinateLimit, Math.min(layoutCoordinateLimit, node.position.y))
+    next[positionKey(node.id)] = { x, y }
+  }
+  positions.value = next
+  markLayoutDirty()
 }
 function onNodeClick(id: string): void { if (connectMode.value && !id.startsWith('network:') && id !== 'center') toggleLink(id) }
 async function setLayoutMode(mode: 'hierarchy' | 'nebula'): Promise<void> {
@@ -444,7 +448,7 @@ async function setLayoutMode(mode: 'hierarchy' | 'nebula'): Promise<void> {
   layoutMode.value = mode
   connectMode.value = false
   linkStart.value = ''
-  persistLayout()
+  markLayoutDirty()
   await nextTick()
   fitView(false)
 }
@@ -453,11 +457,12 @@ function toggleLink(id: string): void {
   if (!linkStart.value) { linkStart.value = id; return }
   if (linkStart.value !== id) links.value = [...links.value, { id: crypto.randomUUID(), from: linkStart.value, to: id }]
   linkStart.value = ''
-  persistLayout()
+  markLayoutDirty()
 }
-function persistLayout(): void {
-  if (isHistorical.value) return
-  emit('save-layout', { version: topologyLayoutVersion, mode: layoutMode.value, positions: positions.value, root_assignments: rootAssignments(), infrastructure: infrastructure.value, confirmed_links: links.value })
+function markLayoutDirty(): void { if (!isHistorical.value) layoutDirty.value = true }
+function saveLayout(): void {
+  if (isHistorical.value || !layoutDirty.value || props.layoutSaving) return
+  emit('save-layout', { version: topologyLayoutVersion, mode: layoutMode.value, positions: positions.value, viewport: viewport.value, root_assignments: rootAssignments(), infrastructure: infrastructure.value, confirmed_links: links.value })
 }
 function addInfrastructure(): void {
   if (isHistorical.value) return
@@ -467,7 +472,7 @@ function addInfrastructure(): void {
   const item = { id, name, category: infraCategory.value, x: 1500 + (infrastructure.value.length % 3) * 300, y: 90 + Math.floor(infrastructure.value.length / 3) * 180 }
   infrastructure.value = [...infrastructure.value, item]
   positions.value = { ...positions.value, [positionKey(`infra:${id}`)]: { x: item.x, y: item.y } }
-  persistLayout()
+  markLayoutDirty()
   infraName.value = ''
   infraDialog.value = false
 }
@@ -479,19 +484,30 @@ function removeInfrastructure(id: string): void {
   delete nextPositions[`nebula:infra:${id}`]
   positions.value = nextPositions
   links.value = links.value.filter((link) => link.from !== `infra:${id}` && link.to !== `infra:${id}`)
-  persistLayout()
+  markLayoutDirty()
 }
 function removeLink(id: string): void {
   if (isHistorical.value) return
   links.value = links.value.filter((link) => link.id !== id)
-  persistLayout()
+  markLayoutDirty()
 }
 async function fitInitialView(): Promise<void> {
   const nodeKey = visibleNodeKey.value
   const snapshot = props.topology.snapshot?.id ?? null
   if (!nodeKey || props.loading || snapshot === fittedSnapshot) return
   await nextTick()
-  if (await fitView(false)) fittedSnapshot = snapshot
+  if (!isHistorical.value && props.topology.layout.viewport) {
+    restoringViewport = true
+    await flowSetViewport(props.topology.layout.viewport)
+    scale.value = props.topology.layout.viewport.zoom
+    restoringViewport = false
+    fittedSnapshot = snapshot
+    return
+  }
+  restoringViewport = true
+  const fitted = await fitView(false)
+  restoringViewport = false
+  if (fitted) fittedSnapshot = snapshot
 }
 watch(() => [props.loading, visibleNodeKey.value, props.topology.snapshot?.id ?? null] as const, () => { void fitInitialView() }, { flush: 'post', immediate: true })
 </script>
@@ -506,7 +522,7 @@ watch(() => [props.loading, visibleNodeKey.value, props.topology.snapshot?.id ??
       <button class="icon-button" type="button" aria-label="缩小拓扑" title="缩小" @click="zoom(-1)"><ZoomOut :size="15" /></button>
       <span class="zoom-value">{{ Math.round(scale * 100) }}%</span>
       <input class="topology-zoom-slider" type="range" min="0" max="100" step="1" :value="zoomSliderValue" :aria-valuetext="`${Math.round(scale * 100)}%`" aria-label="画布缩放" @input="zoomFromSlider(Number(($event.target as HTMLInputElement).value))" />
-      <button class="icon-button" type="button" aria-label="放大拓扑" title="放大" @click="zoom(1)"><ZoomIn :size="15" /></button><button class="subtle-button" type="button" @click="fitView(true)">适应全部</button>
+      <button class="icon-button" type="button" aria-label="放大拓扑" title="放大" @click="zoom(1)"><ZoomIn :size="15" /></button><button class="subtle-button" type="button" @click="fitView(true, true)">适应全部</button><button v-if="!isHistorical" class="primary-button" type="button" :disabled="!layoutDirty || layoutSaving" @click="saveLayout">{{ layoutSaving ? '保存中…' : '保存布局' }}</button><span v-if="layoutSaveError" class="layout-save-status error" role="status">保存失败：{{ layoutSaveError }}</span><span v-else-if="layoutDirty" class="layout-save-status" role="status">布局有未保存的更改</span><span v-else-if="layoutSaved" class="layout-save-status success" role="status">布局已保存</span>
       <template>
         <button v-if="!isHistorical" class="subtle-button" type="button" :aria-pressed="connectMode" @click="connectMode = !connectMode; linkStart = ''"><Network :size="14" />{{ connectMode ? '取消连线' : '标记物理连接' }}</button>
         <button v-if="!isHistorical" class="subtle-button" type="button" @click="infraDialog = true"><Plus :size="14" />添加路由器 / 交换机</button>

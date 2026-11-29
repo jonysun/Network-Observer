@@ -98,3 +98,17 @@ func TestBuildAnalyticsDashboardKeepsUnsupportedTCPAsNull(t *testing.T) {
 		t.Fatalf("unexpected TCP-open capability: %#v", dashboard.Capabilities.ConfirmedTCPConnections)
 	}
 }
+
+func TestTrafficConditionsCombinesDeviceInterfaceAndRemoteIP(t *testing.T) {
+	filter := TrafficFilter{Dimension: "remote_port", DeviceID: "device-1", Interface: "eth0", RemoteIP: "203.0.113.7", From: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}
+	conditions, args := trafficConditions(filter)
+	joined := strings.Join(conditions, " AND ")
+	for _, expected := range []string{"device_id = ?", "interface = ?", "remote_ip = ?"} {
+		if !strings.Contains(joined, expected) {
+			t.Fatalf("combined filter missing %q in %q", expected, joined)
+		}
+	}
+	if len(args) != 6 || args[3] != "device-1" || args[4] != "eth0" || args[5] != "203.0.113.7" {
+		t.Fatalf("unexpected combined filter args: %#v", args)
+	}
+}

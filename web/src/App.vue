@@ -24,7 +24,7 @@ type LANDevice = {
 }
 type TopologyAgent = { id: string; name: string; type: string; device_category: string; last_seen: string; interfaces: LANDevice[]; docker_networks: { id: string; name: string; subnet_cidrs: string[]; containers: { id: string; name: string; ipv4_address?: string }[] }[] }
 type TopologyGroup = { id?: string; network_id: string; network_prefix: string; root_device_key?: string; root_agent_id?: string; center?: { id: string; name: string; known: boolean }; agents: TopologyAgent[]; assets: LANDevice[] }
-type TopologyLayout = { version: number; mode?: 'hierarchy' | 'nebula'; positions: Record<string, { x: number; y: number }>; infrastructure: { id: string; name: string; category: string; x: number; y: number }[]; confirmed_links: { id: string; from: string; to: string }[] }
+type TopologyLayout = { version: number; mode?: 'hierarchy' | 'nebula'; positions: Record<string, { x: number; y: number }>; viewport?: { x: number; y: number; zoom: number }; root_assignments?: Record<string, string>; infrastructure: { id: string; name: string; category: string; x: number; y: number }[]; confirmed_links: { id: string; from: string; to: string }[] }
 type TopologySnapshot = { id: number; captured_at: string }
 type TopologyResponse = { groups: TopologyGroup[]; agents: TopologyAgent[]; layout: TopologyLayout; settings: { snapshot_interval_minutes: number; retention_days: number }; snapshot?: TopologySnapshot; unassigned: { center?: { id: string; name: string; known: boolean }; agents: TopologyAgent[]; assets: LANDevice[] } }
 type Connection = {
@@ -144,6 +144,9 @@ const devices = ref<Device[]>([])
 const lanDevices = ref<LANDevice[]>([])
 const lanNetworks = ref<string[]>([])
 const lanSearch = ref('')
+const lanCategoryFilter = ref('')
+const lanNetworkFilter = ref('')
+const lanStatusFilter = ref('')
 const selectedLANDevice = ref<LANDevice | null>(null)
 const lanAlias = ref('')
 const lanCategory = ref('unknown')
@@ -153,6 +156,9 @@ const selectedTopologySnapshot = ref<number | null>(null)
 const topologyError = ref('')
 const topologySnapshotsError = ref('')
 const topologyLoading = ref(false)
+const topologyLayoutSaving = ref(false)
+const topologyLayoutSaved = ref(false)
+const topologyLayoutSaveError = ref('')
 const editingDeviceID = ref('')
 const deviceProfileForm = ref({ name: '', device_category: 'unknown', latitude: '', longitude: '', dns_metadata_enabled: false })
 const editingDevice = computed(() => devices.value.find((item) => item.id === editingDeviceID.value) ?? null)
@@ -230,6 +236,7 @@ const trafficPort = ref('')
 const trafficDomain = ref('')
 const trafficDevice = ref('')
 const trafficInterface = ref('')
+const trafficRemoteIP = ref('')
 const trafficProtocol = ref('')
 const presenceMinimum = ref('0.8')
 const sortBy = ref<'rate' | 'age'>('rate')
@@ -359,9 +366,15 @@ const trafficAverage = computed(() => (trafficUpload.value + trafficDownload.val
 const presenceTop = computed(() => presence.value.slice(0, 20))
 const filteredLANDevices = computed(() => {
   const needle = lanSearch.value.trim().toLowerCase()
-  if (!needle) return lanDevices.value
-  return lanDevices.value.filter((device) => [device.name, device.device_category, device.mac, device.network_id, ...device.addresses.map((address) => address.ip), ...device.observers.map((observer) => observer.name)].join(' ').toLowerCase().includes(needle))
+  return lanDevices.value.filter((device) => {
+    const matchesText = !needle || [device.name, device.device_category, device.mac, device.network_id, ...device.addresses.map((address) => address.ip), ...device.observers.map((observer) => observer.name)].join(' ').toLowerCase().includes(needle)
+    const matchesCategory = !lanCategoryFilter.value || device.device_category === lanCategoryFilter.value
+    const matchesNetwork = !lanNetworkFilter.value || device.network_id === lanNetworkFilter.value
+    const matchesStatus = !lanStatusFilter.value || (lanStatusFilter.value === 'conflict' ? device.ip_conflict : lanStatusFilter.value === 'stale' ? device.stale : !device.stale)
+    return matchesText && matchesCategory && matchesNetwork && matchesStatus
+  })
 })
+const lanNetworkOptions = computed(() => [...new Set([...lanNetworks.value, ...lanDevices.value.map((device) => device.network_id).filter(Boolean)])].sort())
 const topologyGroups = computed(() => topology.value.groups)
 const hasUnassignedTopology = computed(() => Boolean(topology.value.unassigned.center) || topology.value.unassigned.agents.length > 0 || topology.value.unassigned.assets.length > 0)
 const lanCurrentCount = computed(() => lanDevices.value.filter((device) => !device.stale).length)
@@ -773,8 +786,15 @@ async function selectTopologySnapshot(id: number | null): Promise<void> {
   await loadTopology()
 }
 async function saveTopologyLayout(layout: TopologyLayout): Promise<void> {
-  try { await api('/api/v1/lan/topology/layout', { method: 'PUT', body: JSON.stringify(layout) }) }
-  catch (error) { errorMessage.value = error instanceof Error ? error.message : '无法保存拓扑布局' }
+  topologyLayoutSaving.value = true
+  topologyLayoutSaved.value = false
+  topologyLayoutSaveError.value = ''
+  try {
+    await api('/api/v1/lan/topology/layout', { method: 'PUT', body: JSON.stringify(layout) })
+    topology.value.layout = layout
+    topologyLayoutSaved.value = true
+  } catch (error) { topologyLayoutSaveError.value = error instanceof Error ? error.message : '无法保存拓扑布局' }
+  finally { topologyLayoutSaving.value = false }
 }
 async function saveTopologySettings(settings: TopologyResponse['settings']): Promise<void> {
   try {
@@ -999,6 +1019,7 @@ async function loadTraffic(): Promise<void> {
     if (hideInternalTraffic.value) common.set('hide_internal', 'true')
     if (trafficDevice.value) common.set('device_id', trafficDevice.value)
     if (trafficInterface.value.trim()) common.set('interface', trafficInterface.value.trim())
+    if (trafficRemoteIP.value.trim()) common.set('remote_ip', trafficRemoteIP.value.trim())
     if (trafficProtocol.value) common.set('protocol', trafficProtocol.value)
     if (trafficDomain.value.trim()) common.set('domain', trafficDomain.value.trim())
     if (trafficPort.value.trim()) common.set(trafficPortRole.value, trafficPort.value.trim())
@@ -1042,6 +1063,10 @@ async function loadTrafficPresence(requestID: number, from: Date, to: Date): Pro
     const params = new URLSearchParams({ from: from.toISOString(), to: to.toISOString(), minimum_ratio: presenceMinimum.value, limit: '100' })
     if (hideInternalTraffic.value) params.set('hide_internal', 'true')
     if (trafficDevice.value) params.set('device_id', trafficDevice.value)
+    if (trafficInterface.value.trim()) params.set('interface', trafficInterface.value.trim())
+    if (trafficRemoteIP.value.trim()) params.set('remote_ip', trafficRemoteIP.value.trim())
+    if (trafficProtocol.value) params.set('protocol', trafficProtocol.value)
+    if (trafficPort.value.trim()) params.set(trafficPortRole.value, trafficPort.value.trim())
     if (trafficDomain.value.trim()) params.set('domain', trafficDomain.value.trim())
     const result = await api<{ items: PresencePoint[] }>('/api/v1/presence?' + params, { signal: controller.signal })
     if (requestID === trafficRequestID) {
@@ -1209,7 +1234,7 @@ function capabilityStatus(capability: Capability): string {
 watch(() => enrollmentForm.value.security_mode, (securityMode, previousSecurityMode) => {
   switchDefaultAgentPort(securityMode, previousSecurityMode)
 })
-watch([trafficDimension, trafficPeriod, trafficPortRole, trafficPort, trafficDomain, trafficDevice, trafficInterface, trafficProtocol], () => { if (signedIn.value && view.value === 'traffic') { if (trafficDebounce) window.clearTimeout(trafficDebounce); trafficDebounce = window.setTimeout(() => void loadTraffic(), 250) } })
+watch([trafficDimension, trafficPeriod, trafficPortRole, trafficPort, trafficDomain, trafficDevice, trafficInterface, trafficRemoteIP, trafficProtocol], () => { if (signedIn.value && view.value === 'traffic') { if (trafficDebounce) window.clearTimeout(trafficDebounce); trafficDebounce = window.setTimeout(() => void loadTraffic(), 250) } })
 watch(presenceMinimum, () => { if (signedIn.value && view.value === 'traffic' && trafficPresenceVisible.value) { trafficPresenceController?.abort(); if (trafficPresenceTimer) window.clearTimeout(trafficPresenceTimer); trafficPresenceLoading.value = true; trafficPresenceTimer = window.setTimeout(() => { const to = new Date(); const hours = trafficPeriod.value === '7d' ? 168 : trafficPeriod.value === '30d' ? 720 : 24; void loadTrafficPresence(trafficRequestID, new Date(to.getTime() - hours * 60 * 60 * 1000), to) }, 250) } })
 watch([analyticsPeriod, analyticsDevice, hideInternalTraffic], () => { if (signedIn.value && view.value === 'overview') { if (analyticsDebounce) window.clearTimeout(analyticsDebounce); analyticsDebounce = window.setTimeout(() => void loadAnalyticsDashboard(), 250) } })
 watch([selectedDevice, selectedProtocol, attributionFilter, searchText], () => { connectionPage.value = 0 })
@@ -1391,7 +1416,7 @@ onBeforeUnmount(() => {
       <section v-else-if="view === 'devices'" class="page-content">
         <div class="page-heading"><div><h1>设备</h1><p>{{ devices.length }} 台已注册探针 · 凭证可单独吊销</p></div><button class="primary-button" @click="beginEnrollment"><Plus :size="16" />添加设备</button></div>
         <div class="table-wrap"><table class="data-table"><thead><tr><th>设备</th><th>Agent 角色</th><th>设备类别</th><th>系统 / 架构</th><th>版本</th><th>能力</th><th>升级状态</th><th>最近心跳</th><th>状态</th><th>操作</th></tr></thead><tbody>
-          <tr v-for="device in devices" :key="device.id"><td><strong>{{ device.name }}</strong><div class="sub-cell">{{ device.id }}</div></td><td>{{ device.type }}</td><td>{{ categoryLabel(device.device_category) }}</td><td>{{ device.os || '—' }}<div class="sub-cell">{{ device.architecture || '—' }}</div></td><td>{{ device.agent_version || '—' }}</td><td><div class="capability-list"><span class="capability" :class="device.dns_metadata_enabled ? 'good' : 'historical'" :title="`Center 期望配置，版本 ${device.config_revision}；Agent 实际采集状态以 Agent DNS 采集能力为准`">Center DNS 配置 · {{ device.dns_metadata_enabled ? '开启' : '关闭' }}</span><span v-for="capability in device.capabilities" :key="capability.name" class="capability" :class="capabilityClass(capability.status)" :title="capability.detail">{{ capabilityName(capability.name) }} · {{ capabilityStatus(capability) }}</span><span v-if="!device.capabilities.length" class="sub-cell">等待能力报告</span></div></td><td class="agent-upgrade-cell"><span class="capability" :class="device.agent_upgrade?.state === 'failed' ? 'bad' : device.agent_upgrade?.state === 'up_to_date' || device.agent_upgrade?.state === 'succeeded' ? 'good' : upgradeInProgress(device) ? 'warn' : device.agent_upgrade?.supported ? 'historical' : 'bad'">{{ agentUpgradeStateLabel(device.agent_upgrade) }}</span><div v-if="device.agent_upgrade?.message || device.agent_upgrade?.reason" class="sub-cell upgrade-message">{{ device.agent_upgrade.message || device.agent_upgrade.reason }}</div><div v-if="device.agent_upgrade?.target_version" class="sub-cell">目标 {{ device.agent_upgrade.target_version }}</div></td><td>{{ formatTime(device.last_seen) }}</td><td><span class="small-status" :class="device.online ? 'good' : 'bad'">{{ device.online ? '在线' : '离线' }}</span></td><td class="device-actions"><button class="icon-button" :aria-label="`编辑${device.name}名称、类别和 DNS 采集`" title="编辑设备资料和 DNS 采集" @click="beginDeviceProfile(device)"><Pencil :size="15" /></button><button class="icon-button" :aria-label="`升级${device.name}的 Agent`" :title="device.agent_upgrade?.reason || '升级 Agent'" :disabled="!device.agent_upgrade?.supported || upgradeInProgress(device) || device.agent_upgrade?.state === 'up_to_date' || upgradingDeviceID === device.id" @click="openAgentUpgrade(device)"><LoaderCircle v-if="upgradingDeviceID === device.id" class="spin" :size="15" /><ArrowDownToLine v-else :size="15" /></button><button class="icon-button danger-icon" :aria-label="`吊销${device.name}凭证`" title="吊销设备凭证" :disabled="revokingDeviceID === device.id" @click="revokeDevice(device)"><LoaderCircle v-if="revokingDeviceID === device.id" class="spin" :size="15" /><ShieldCheck v-else :size="15" /></button></td></tr>
+          <tr v-for="device in devices" :key="device.id"><td><strong>{{ device.name }}</strong><div class="sub-cell">{{ device.id }}</div></td><td>{{ device.type }}</td><td>{{ categoryLabel(device.device_category) }}</td><td>{{ device.os || '—' }}<div class="sub-cell">{{ device.architecture || '—' }}</div></td><td>{{ device.agent_version || '—' }}</td><td><div class="capability-list"><span class="capability" :class="device.dns_metadata_enabled ? 'good' : 'historical'" :title="`Center 期望配置，版本 ${device.config_revision}；Agent 实际采集状态以 Agent DNS 采集能力为准`">Center DNS 配置 · {{ device.dns_metadata_enabled ? '开启' : '关闭' }}</span><span v-for="capability in device.capabilities" :key="capability.name" class="capability-item"><span class="capability" :class="capabilityClass(capability.status)" :title="capability.detail">{{ capabilityName(capability.name) }} · {{ capabilityStatus(capability) }}</span><small v-if="capability.name === 'local_wal' && capability.status === 'degraded' && capability.detail" class="capability-detail">{{ capability.detail }}</small></span><span v-if="!device.capabilities.length" class="sub-cell">等待能力报告</span></div></td><td class="agent-upgrade-cell"><span class="capability" :class="device.agent_upgrade?.state === 'failed' ? 'bad' : device.agent_upgrade?.state === 'up_to_date' || device.agent_upgrade?.state === 'succeeded' ? 'good' : upgradeInProgress(device) ? 'warn' : device.agent_upgrade?.supported ? 'historical' : 'bad'">{{ agentUpgradeStateLabel(device.agent_upgrade) }}</span><div v-if="device.agent_upgrade?.message || device.agent_upgrade?.reason" class="sub-cell upgrade-message">{{ device.agent_upgrade.message || device.agent_upgrade.reason }}</div><div v-if="device.agent_upgrade?.target_version" class="sub-cell">目标 {{ device.agent_upgrade.target_version }}</div></td><td>{{ formatTime(device.last_seen) }}</td><td><span class="small-status" :class="device.online ? 'good' : 'bad'">{{ device.online ? '在线' : '离线' }}</span></td><td class="device-actions"><button class="icon-button" :aria-label="`编辑${device.name}名称、类别和 DNS 采集`" title="编辑设备资料和 DNS 采集" @click="beginDeviceProfile(device)"><Pencil :size="15" /></button><button class="icon-button" :aria-label="`升级${device.name}的 Agent`" :title="device.agent_upgrade?.reason || '升级 Agent'" :disabled="!device.agent_upgrade?.supported || upgradeInProgress(device) || device.agent_upgrade?.state === 'up_to_date' || upgradingDeviceID === device.id" @click="openAgentUpgrade(device)"><LoaderCircle v-if="upgradingDeviceID === device.id" class="spin" :size="15" /><ArrowDownToLine v-else :size="15" /></button><button class="icon-button danger-icon" :aria-label="`吊销${device.name}凭证`" title="吊销设备凭证" :disabled="revokingDeviceID === device.id" @click="revokeDevice(device)"><LoaderCircle v-if="revokingDeviceID === device.id" class="spin" :size="15" /><ShieldCheck v-else :size="15" /></button></td></tr>
         </tbody></table><div v-if="!devices.length && !loading" class="empty-state"><Network :size="26" /><strong>暂无设备</strong><span>通过 Endpoint 或 Gateway Agent 注册设备</span></div></div>
       </section>
 
@@ -1413,6 +1438,9 @@ onBeforeUnmount(() => {
             :stale-count="lanStaleCount"
             :loading="topologyLoading"
             :load-error="topologyError"
+            :layout-saving="topologyLayoutSaving"
+            :layout-saved="topologyLayoutSaved"
+            :layout-save-error="topologyLayoutSaveError"
             @open-agent="openTopologyCanvasAgent"
             @open-asset="openTopologyCanvasAsset"
             @select-snapshot="selectTopologySnapshot"
@@ -1420,11 +1448,11 @@ onBeforeUnmount(() => {
             @save-settings="saveTopologySettings"
           />
         </section>
-        <div class="toolbar"><label class="search-control"><Search :size="16" /><input v-model="lanSearch" placeholder="搜索设备名、IP、MAC、网段或观察 Agent" /></label><span class="lan-network-summary">{{ lanNetworks.join(' · ') || '尚未发现本机网段' }}</span></div>
+        <search class="toolbar lan-filter-toolbar" aria-label="筛选局域网设备"><label class="search-control"><Search :size="16" /><input v-model="lanSearch" type="search" placeholder="搜索设备名、IP、MAC 或观察 Agent" /></label><label class="select-control"><span>类别</span><select v-model="lanCategoryFilter"><option value="">全部类别</option><option value="unknown">未指定</option><option value="computer">计算机</option><option value="router">路由器</option><option value="gateway">网关</option><option value="switch">交换机</option><option value="laptop">笔记本</option><option value="tablet">平板</option><option value="phone">手机</option><option value="tv">电视</option><option value="server">服务器</option><option value="nas">NAS</option><option value="other">其他</option></select><ChevronDown :size="14" /></label><label class="select-control"><span>网段</span><select v-model="lanNetworkFilter"><option value="">全部网段</option><option v-for="network in lanNetworkOptions" :key="network" :value="network">{{ network }}</option></select><ChevronDown :size="14" /></label><label class="select-control"><span>状态</span><select v-model="lanStatusFilter"><option value="">全部状态</option><option value="current">近期可见</option><option value="stale">过期记录</option><option value="conflict">疑似冲突</option></select><ChevronDown :size="14" /></label><span class="lan-network-summary">{{ filteredLANDevices.length }} / {{ lanDevices.length }} 台 · {{ lanNetworks.join(' · ') || '尚未发现本机网段' }}</span><button v-if="lanSearch || lanCategoryFilter || lanNetworkFilter || lanStatusFilter" type="button" class="text-button" @click="lanSearch = ''; lanCategoryFilter = ''; lanNetworkFilter = ''; lanStatusFilter = ''">清除筛选</button></search>
         <div class="lan-layout" :class="{ 'with-detail': selectedLANDevice }">
-          <div class="table-wrap"><table class="data-table lan-table"><thead><tr><th>设备 / 网段</th><th>类别</th><th>IPv4 / IPv6</th><th>观察 Agent</th><th>最后出现</th><th>状态</th></tr></thead><tbody>
+          <div class="table-wrap" role="region" tabindex="0" aria-label="局域网设备列表，可横向滚动"><table class="data-table lan-table"><caption class="sr-only">局域网设备列表</caption><thead><tr><th>设备 / 网段</th><th>类别</th><th>IPv4 / IPv6</th><th>观察 Agent</th><th>最后出现</th><th>状态</th></tr></thead><tbody>
             <tr v-for="device in filteredLANDevices" :key="device.key" :class="{ 'selected-row': selectedLANDevice?.key === device.key }" @click="openLANDevice(device)">
-              <td><button class="lan-name-link" @click.stop="openLANDevice(device)">{{ device.name }}</button><div class="sub-cell"><code>{{ device.mac || 'MAC 未知' }}</code></div><div class="sub-cell">{{ device.network_id }}</div></td><td><span class="category-pill">{{ categoryLabel(device.device_category) }}</span><small class="category-source">{{ device.category_source === 'manual' ? '手动' : device.category_source === 'agent' ? 'Agent 同步' : '未设置' }}</small></td>
+              <td><button class="lan-name-link" @click.stop="openLANDevice(device)">{{ device.name }}</button><div class="sub-cell"><code>{{ device.mac || 'MAC 未知' }}</code></div><div class="sub-cell">{{ device.network_id }}</div></td><td><span class="category-pill">{{ categoryLabel(device.device_category) }}</span><small class="category-source">{{ device.category_source === 'manual' ? '手动' : device.category_source === 'agent' ? 'Agent 同步' : '未设置' }}</small><button class="text-button lan-type-action" @click.stop="openLANDevice(device)">指定类型</button></td>
               <td><div v-for="address in device.addresses" :key="address.ip" class="lan-address"><code>{{ address.ip }}</code><small>{{ address.interfaces.join(', ') || '接口未知' }} · {{ address.state }}</small></div></td>
               <td><span v-if="device.observers.length" class="observer-count" :title="device.observers.map((observer) => observer.name).join(', ')">{{ device.observers.length }} 个观察点</span><span v-else class="sub-cell">—</span><small class="observer-names">{{ device.observers.map((observer) => observer.name || observer.id.slice(0, 8)).join(', ') }}</small></td>
               <td>{{ formatTime(device.last_seen) }}</td>
@@ -1449,6 +1477,8 @@ onBeforeUnmount(() => {
           <label class="select-control"><Filter :size="15" /><select v-model="trafficProtocol"><option value="">TCP + UDP</option><option value="tcp">TCP</option><option value="udp">UDP</option></select><ChevronDown :size="14" /></label>
           <label class="search-control"><Search :size="16" /><input v-model="trafficPort" inputmode="numeric" placeholder="端口（按角色）" /></label>
           <label class="select-control"><select v-model="trafficPortRole"><option value="local_port">本地端口</option><option value="remote_port">远端口</option></select><ChevronDown :size="14" /></label>
+          <label class="search-control" for="traffic-interface"><span>网卡</span><input id="traffic-interface" v-model="trafficInterface" type="search" placeholder="例如 eth0" /></label>
+          <label class="search-control" for="traffic-remote-ip"><span>远端 IP</span><input id="traffic-remote-ip" v-model="trafficRemoteIP" type="search" placeholder="IPv4 / IPv6" /></label>
           <label class="search-control"><Search :size="16" /><input v-model="trafficDomain" placeholder="域名过滤" /></label>
         </div>
         <div class="traffic-kpis"><article class="metric"><span>上传</span><strong>{{ formatBytes(trafficUpload) }}</strong></article><article class="metric"><span>下载</span><strong>{{ formatBytes(trafficDownload) }}</strong></article><article class="metric"><span>峰值速率</span><strong>{{ formatRate(trafficPeak) }}</strong></article><article class="metric"><span>平均速率</span><strong>{{ formatRate(trafficAverage) }}</strong></article></div>

@@ -22,7 +22,7 @@ var allowedTrafficDimensions = map[string]bool{
 type TrafficFilter struct {
 	Dimension, Value, DeviceID, Interface, Protocol              string
 	LocalPort, RemotePort                                        uint16
-	SourceIP, DestinationIP, Domain, Organization                string
+	SourceIP, DestinationIP, RemoteIP, Domain, Organization      string
 	ASN                                                          uint32
 	Country, Region, City, ProcessName, ContainerName, Direction string
 	From, To                                                     time.Time
@@ -446,29 +446,44 @@ func (s *Store) Presence(ctx context.Context, deviceID, domainFilter string, fro
 }
 
 func (s *Store) PresenceFiltered(ctx context.Context, deviceID, domainFilter string, from, to time.Time, minimumRatio float64, limit uint32, hideInternal bool, networks []string) ([]domain.PresencePoint, error) {
+	return s.PresenceFilteredByFilter(ctx, TrafficFilter{DeviceID: deviceID, Domain: domainFilter, From: from, To: to, HideInternal: hideInternal, LANNetworks: networks}, minimumRatio, limit)
+}
+
+func (s *Store) PresenceFilteredByFilter(ctx context.Context, filter TrafficFilter, minimumRatio float64, limit uint32) ([]domain.PresencePoint, error) {
 	where := `bucket >= ? AND bucket < ?`
-	args := []any{from.UTC(), to.UTC()}
-	if deviceID != "" {
-		where += ` AND device_id = ?`
-		args = append(args, deviceID)
+	args := []any{filter.From.UTC(), filter.To.UTC()}
+	add := func(column, value string) {
+		if value != "" {
+			where += ` AND ` + column + ` = ?`
+			args = append(args, value)
+		}
 	}
-	if domainFilter != "" {
-		where += ` AND domain = ?`
-		args = append(args, domainFilter)
+	add("device_id", filter.DeviceID)
+	add("domain", filter.Domain)
+	add("interface", filter.Interface)
+	add("remote_ip", filter.RemoteIP)
+	add("protocol", filter.Protocol)
+	if filter.LocalPort != 0 {
+		where += ` AND local_port = ?`
+		args = append(args, filter.LocalPort)
 	}
-	if hideInternal {
-		condition, values := internalFlowExclusion("source_ip", "destination_ip", networks)
+	if filter.RemotePort != 0 {
+		where += " AND (" + analyticsPresenceRemotePortExpression() + ") = ?"
+		args = append(args, filter.RemotePort)
+	}
+	if filter.HideInternal {
+		condition, values := internalFlowExclusion("source_ip", "destination_ip", filter.LANNetworks)
 		where += ` AND ` + condition
 		args = append(args, values...)
 	}
-	minimumActiveSeconds := minimumRatio * to.Sub(from).Seconds()
+	minimumActiveSeconds := minimumRatio * filter.To.Sub(filter.From).Seconds()
 	rows, err := s.ClickHouse.QueryContext(ctx, presenceQuery(where), append(args, minimumActiveSeconds, limit)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	result := make([]domain.PresencePoint, 0)
-	denominator := to.Sub(from).Seconds()
+	denominator := filter.To.Sub(filter.From).Seconds()
 	if denominator <= 0 {
 		denominator = 1
 	}
@@ -498,11 +513,11 @@ func (s *Store) PresenceFiltered(ctx context.Context, deviceID, domainFilter str
 func presenceQuery(where string) string {
 	return `
 		SELECT device_id, flow_id, protocol, source_ip, source_port, destination_ip, destination_port,
-			any(domain), min(first_seen), max(last_seen), sum(observed_minutes), sum(active_seconds),
+			any(minute_domain), min(first_seen), max(last_seen), sum(observed_minutes), sum(active_seconds),
 			sum(upload_bytes), sum(download_bytes), any(asn), any(organization), any(country), any(region), any(city), max(estimated), any(gap_reason)
 		FROM (
 			SELECT bucket, device_id, flow_id, protocol, source_ip, source_port, destination_ip, destination_port,
-				any(domain) AS domain, min(first_seen) AS first_seen, max(last_seen) AS last_seen,
+				any(domain) AS minute_domain, min(first_seen) AS first_seen, max(last_seen) AS last_seen,
 				toUInt32(1) AS observed_minutes, least(toUInt32(60), sum(active_seconds)) AS active_seconds,
 				sum(upload_bytes) AS upload_bytes, sum(download_bytes) AS download_bytes,
 				any(asn) AS asn, any(organization) AS organization, any(country) AS country, any(region) AS region,
@@ -652,6 +667,7 @@ func trafficConditions(filter TrafficFilter) ([]string, []any) {
 	add("protocol", filter.Protocol)
 	add("source_ip", filter.SourceIP)
 	add("destination_ip", filter.DestinationIP)
+	add("remote_ip", filter.RemoteIP)
 	add("domain", filter.Domain)
 	add("organization", filter.Organization)
 	add("country", filter.Country)

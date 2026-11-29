@@ -271,6 +271,10 @@ func (s *Server) handleSaveLANTopologyLayout(w http.ResponseWriter, r *http.Requ
 		writeError(w, r, http.StatusBadRequest, "invalid_layout", "topology mode must be hierarchy or nebula")
 		return
 	}
+	if layout.Viewport != nil && (layout.Viewport.X < -1000000 || layout.Viewport.X > 1000000 || layout.Viewport.Y < -1000000 || layout.Viewport.Y > 1000000 || layout.Viewport.Zoom < 0.02 || layout.Viewport.Zoom > 5) {
+		writeError(w, r, http.StatusBadRequest, "invalid_layout", "topology viewport contains invalid coordinates or zoom")
+		return
+	}
 	if layout.Positions == nil || len(layout.Positions) > 20000 || len(layout.RootAssignments) > 20000 || len(layout.Infrastructure) > 500 || len(layout.ConfirmedLinks) > 2000 {
 		writeError(w, r, http.StatusBadRequest, "invalid_layout", "topology layout exceeds supported limits")
 		return
@@ -662,7 +666,7 @@ func writeOverviewRankingResponse(w http.ResponseWriter, from, to time.Time, tru
 }
 
 func (s *Server) trafficFilterFromRequest(r *http.Request, dimension string, from, to time.Time, limit uint32) (store.TrafficFilter, error) {
-	filter := store.TrafficFilter{Dimension: dimension, Value: r.URL.Query().Get("value"), DeviceID: r.URL.Query().Get("device_id"), Interface: r.URL.Query().Get("interface"), Protocol: strings.ToLower(r.URL.Query().Get("protocol")), SourceIP: r.URL.Query().Get("source_ip"), DestinationIP: r.URL.Query().Get("destination_ip"), Domain: r.URL.Query().Get("domain"), Organization: r.URL.Query().Get("organization"), Country: r.URL.Query().Get("country"), Region: r.URL.Query().Get("region"), City: r.URL.Query().Get("city"), ProcessName: r.URL.Query().Get("process"), ContainerName: r.URL.Query().Get("container"), Direction: strings.ToLower(r.URL.Query().Get("direction")), From: from, To: to, Limit: limit}
+	filter := store.TrafficFilter{Dimension: dimension, Value: r.URL.Query().Get("value"), DeviceID: r.URL.Query().Get("device_id"), Interface: r.URL.Query().Get("interface"), Protocol: strings.ToLower(r.URL.Query().Get("protocol")), SourceIP: r.URL.Query().Get("source_ip"), DestinationIP: r.URL.Query().Get("destination_ip"), RemoteIP: r.URL.Query().Get("remote_ip"), Domain: r.URL.Query().Get("domain"), Organization: r.URL.Query().Get("organization"), Country: r.URL.Query().Get("country"), Region: r.URL.Query().Get("region"), City: r.URL.Query().Get("city"), ProcessName: r.URL.Query().Get("process"), ContainerName: r.URL.Query().Get("container"), Direction: strings.ToLower(r.URL.Query().Get("direction")), From: from, To: to, Limit: limit}
 	for key, target := range map[string]*uint16{"local_port": &filter.LocalPort, "remote_port": &filter.RemotePort} {
 		if value := r.URL.Query().Get(key); value != "" {
 			parsed, err := strconv.ParseUint(value, 10, 16)
@@ -685,7 +689,7 @@ func (s *Server) trafficFilterFromRequest(r *http.Request, dimension string, fro
 	if filter.Direction != "" && filter.Direction != "upload" && filter.Direction != "download" {
 		return filter, errors.New("direction must be upload or download")
 	}
-	for key, value := range map[string]string{"source_ip": filter.SourceIP, "destination_ip": filter.DestinationIP} {
+	for key, value := range map[string]string{"source_ip": filter.SourceIP, "destination_ip": filter.DestinationIP, "remote_ip": filter.RemoteIP} {
 		if value != "" && net.ParseIP(value) == nil {
 			return filter, fmt.Errorf("%s must be a valid IP address", key)
 		}
@@ -789,20 +793,12 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	hideInternal, err := queryHideInternal(r)
+	filter, err := s.trafficFilterFromRequest(r, "device", from, to, 0)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
 	}
-	var networks []string
-	if hideInternal {
-		networks, err = s.store.ListLANNetworks(r.Context())
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "query_failed", "could not load LAN network ranges")
-			return
-		}
-	}
-	items, err := s.store.PresenceFiltered(r.Context(), r.URL.Query().Get("device_id"), r.URL.Query().Get("domain"), from, to, ratio, queryUint(r, "limit", 500, 5000), hideInternal, networks)
+	items, err := s.store.PresenceFilteredByFilter(r.Context(), filter, ratio, queryUint(r, "limit", 500, 5000))
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, "query_failed", err.Error())
 		return
